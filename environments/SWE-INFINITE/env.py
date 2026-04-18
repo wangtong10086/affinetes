@@ -696,6 +696,16 @@ bash /workspace/entryscript.sh
         ep.last_patch_hash = checkpoint.patch_hash
         ep.last_changed_files = list(checkpoint.changed_files)
 
+    def _refresh_working_tree_state(self, ep: EpisodeState) -> None:
+        """Refresh lightweight working-tree state after a step."""
+        try:
+            current = self._capture_working_tree_checkpoint(ep)
+        except Exception as exc:
+            print(f"[SWE-INFINITE] Warning: failed to refresh working tree state: {exc}")
+            return
+        ep.last_patch_hash = current.patch_hash
+        ep.last_changed_files = list(current.changed_files)
+
     def _start_container(self, docker_image: str, container_name: str) -> str:
         """Start a Docker container and return the container ID."""
         print(f"[SWE-INFINITE] Pulling image: {docker_image}")
@@ -1001,6 +1011,7 @@ bash /workspace/entryscript.sh
         observation = self._render_template(action_observation_template, output=output)
         ep.messages.append({"role": "user", "content": observation, "timestamp": time.time()})
         ep.latest_observation = observation
+        self._refresh_working_tree_state(ep)
 
         return OpenEnvResponse(
             observation=observation,
