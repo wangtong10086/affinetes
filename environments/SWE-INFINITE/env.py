@@ -526,11 +526,12 @@ bash /workspace/entryscript.sh
     # ===== OpenEnv Helper Methods =====
 
     def _load_agent_config(self) -> Dict[str, Any]:
-        config_path = Path(__file__).parent / "config.yaml"
-        if config_path.exists():
-            with open(config_path, "r") as f:
-                config = yaml.safe_load(f)
-                return config.get("agent", {})
+        config_dir = Path(__file__).parent
+        for config_path in (config_dir / "config.yaml", config_dir / "agents" / "config.yaml"):
+            if config_path.exists():
+                with open(config_path, "r") as f:
+                    config = yaml.safe_load(f)
+                    return config.get("agent", {})
         return {}
 
     def _render_template(self, template: str, **kwargs) -> str:
