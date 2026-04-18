@@ -12,9 +12,12 @@ Flow:
 """
 
 import base64
+import copy
+import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -33,6 +36,7 @@ from agents import (
     SUPPORTED_AGENTS, select_agent,
 )
 from affinetes.core.openenv import OpenEnvResponse
+from affinetes.core.openenv import OpenEnvCheckpointRef, OpenEnvCheckpointResponse, OpenEnvRestoreResponse, OpenEnvStateResponse
 from utils import (
     SANITIZE_GIT_SCRIPT,
     NORMALIZE_TIMESTAMPS_SCRIPT,
@@ -86,6 +90,33 @@ class EpisodeState:
     step_limit: int = DEFAULT_STEP_LIMIT
     command_timeout: int = DEFAULT_COMMAND_TIMEOUT
     start_time: float = field(default_factory=time.time)
+    latest_observation: str = ""
+    checkpoint_counter: int = 0
+    checkpoints: Dict[str, "EpisodeCheckpoint"] = field(default_factory=dict)
+    last_patch_hash: str = ""
+    last_changed_files: List[str] = field(default_factory=list)
+
+
+@dataclass
+class EpisodeCheckpoint:
+    """Working-tree checkpoint for a live episode."""
+
+    checkpoint_id: str
+    episode_id: str
+    step_count: int
+    messages: List[Dict[str, Any]]
+    done: bool
+    truncated: bool
+    submitted_patch: str
+    latest_observation: str
+    git_status_short: str
+    diff_patch: str
+    cached_diff_patch: str
+    patch_hash: str
+    changed_files: List[str]
+    file_snapshots: Dict[str, Dict[str, Any]]
+    staged_paths: List[str]
+    created_at: float = field(default_factory=time.time)
 
 
 class InfiniteActor:
@@ -521,6 +552,144 @@ bash /workspace/entryscript.sh
             info["error"] = error
         return info
 
+    def _unsupported_openenv_operation(
+        self,
+        operation: str,
+        *,
+        episode_id: Optional[str] = None,
+        message: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "episode_id": episode_id,
+            "info": {
+                "error": {
+                    "type": "unsupported_operation",
+                    "message": message or f"{operation} is not supported by this environment",
+                    "retryable": False,
+                }
+            },
+        }
+
+    def _command(self, text: str) -> str:
+        return f"cd /app && {text}"
+
+    def _compute_patch_hash(self, git_status_short: str, diff_patch: str, cached_diff_patch: str) -> str:
+        payload = "\n".join([git_status_short, "===UNSTAGED===", diff_patch, "===CACHED===", cached_diff_patch])
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _parse_git_status(self, status_text: str) -> tuple[Dict[str, Dict[str, Any]], List[str]]:
+        snapshots: Dict[str, Dict[str, Any]] = {}
+        staged_paths: List[str] = []
+        for raw_line in status_text.splitlines():
+            if not raw_line.strip():
+                continue
+            status = raw_line[:2]
+            path_text = raw_line[3:].strip() if len(raw_line) > 3 else ""
+            old_path = ""
+            new_path = path_text
+            if " -> " in path_text:
+                old_path, new_path = [part.strip() for part in path_text.split(" -> ", 1)]
+            x = status[0] if len(status) >= 1 else " "
+            y = status[1] if len(status) >= 2 else " "
+            deleted = "D" in status
+
+            if old_path and x != " ":
+                snapshots[old_path] = {"exists": False, "status": status}
+                staged_paths.append(old_path)
+            if new_path:
+                snapshots[new_path] = {"exists": not deleted, "status": status}
+                if x not in (" ", "?"):
+                    staged_paths.append(new_path)
+        deduped_staged = list(dict.fromkeys(path for path in staged_paths if path))
+        return snapshots, deduped_staged
+
+    def _capture_working_tree_checkpoint(self, ep: EpisodeState) -> EpisodeCheckpoint:
+        status_result = self._execute_in_container(ep.container_id, self._command("git status --short"), timeout=30)
+        git_status_short = status_result.get("output", "")
+
+        diff_result = self._execute_in_container(ep.container_id, self._command(f"git diff -- {DIFF_EXTENSIONS}"), timeout=60)
+        cached_diff_result = self._execute_in_container(
+            ep.container_id,
+            self._command(f"git diff --cached -- {DIFF_EXTENSIONS}"),
+            timeout=60,
+        )
+        diff_patch = (diff_result.get("output") or "").rstrip("\n")
+        cached_diff_patch = (cached_diff_result.get("output") or "").rstrip("\n")
+
+        file_snapshots, staged_paths = self._parse_git_status(git_status_short)
+        changed_files = list(file_snapshots.keys())
+        if len(changed_files) > 2:
+            raise RuntimeError(f"checkpoint limit exceeded: {len(changed_files)} changed files > 2")
+
+        for path, meta in file_snapshots.items():
+            if not meta.get("exists", True):
+                continue
+            quoted = shlex.quote(path)
+            result = self._execute_in_container(
+                ep.container_id,
+                self._command(f"base64 -w0 -- {quoted}"),
+                timeout=60,
+            )
+            if result.get("returncode", 1) != 0:
+                raise RuntimeError(f"failed to capture file snapshot: {path}")
+            meta["content_b64"] = (result.get("output") or "").strip()
+
+        checkpoint_id = f"{ep.episode_id}-ckpt-{ep.checkpoint_counter + 1}"
+        patch_hash = self._compute_patch_hash(git_status_short, diff_patch, cached_diff_patch)
+        return EpisodeCheckpoint(
+            checkpoint_id=checkpoint_id,
+            episode_id=ep.episode_id,
+            step_count=ep.step_count,
+            messages=copy.deepcopy(ep.messages),
+            done=ep.done,
+            truncated=ep.truncated,
+            submitted_patch=ep.submitted_patch,
+            latest_observation=ep.latest_observation,
+            git_status_short=git_status_short,
+            diff_patch=diff_patch,
+            cached_diff_patch=cached_diff_patch,
+            patch_hash=patch_hash,
+            changed_files=changed_files,
+            file_snapshots=file_snapshots,
+            staged_paths=staged_paths,
+        )
+
+    def _restore_working_tree_checkpoint(self, ep: EpisodeState, checkpoint: EpisodeCheckpoint) -> None:
+        self._sanitize_git_in_container(ep.container_id)
+
+        for path, meta in checkpoint.file_snapshots.items():
+            quoted = shlex.quote(path)
+            if not meta.get("exists", True):
+                self._execute_in_container(ep.container_id, self._command(f"rm -f -- {quoted}"), timeout=30)
+                continue
+            parent = Path(path).parent.as_posix()
+            if parent and parent != ".":
+                self._execute_in_container(ep.container_id, self._command(f"mkdir -p -- {shlex.quote(parent)}"), timeout=30)
+            content_b64 = meta.get("content_b64", "")
+            write_cmd = f"printf '%s' {shlex.quote(content_b64)} | base64 -d > {quoted}"
+            result = self._execute_in_container(ep.container_id, self._command(write_cmd), timeout=60)
+            if result.get("returncode", 1) != 0:
+                raise RuntimeError(f"failed to restore file snapshot: {path}")
+
+        if checkpoint.staged_paths:
+            quoted_paths = " ".join(shlex.quote(path) for path in checkpoint.staged_paths)
+            stage_result = self._execute_in_container(ep.container_id, self._command(f"git add -A -- {quoted_paths}"), timeout=60)
+            if stage_result.get("returncode", 1) != 0:
+                raise RuntimeError("failed to restore staged paths")
+
+        current = self._capture_working_tree_checkpoint(ep)
+        if current.patch_hash != checkpoint.patch_hash:
+            raise RuntimeError("checkpoint restore verification failed: patch hash mismatch")
+
+        ep.step_count = checkpoint.step_count
+        ep.messages = copy.deepcopy(checkpoint.messages)
+        ep.done = checkpoint.done
+        ep.truncated = checkpoint.truncated
+        ep.submitted_patch = checkpoint.submitted_patch
+        ep.latest_observation = checkpoint.latest_observation
+        ep.last_patch_hash = checkpoint.patch_hash
+        ep.last_changed_files = list(checkpoint.changed_files)
+
     def _start_container(self, docker_image: str, container_name: str) -> str:
         """Start a Docker container and return the container ID."""
         print(f"[SWE-INFINITE] Pulling image: {docker_image}")
@@ -679,9 +848,9 @@ bash /workspace/entryscript.sh
 
             ep.messages.append({"role": "system", "content": system_msg, "timestamp": time.time()})
             ep.messages.append({"role": "user", "content": instance_msg, "timestamp": time.time()})
+            ep.latest_observation = observation = f"{system_msg}\n\n{instance_msg}"
 
             self._episodes[episode_id] = ep
-            observation = f"{system_msg}\n\n{instance_msg}"
 
             return OpenEnvResponse(
                 observation=observation,
@@ -754,6 +923,7 @@ bash /workspace/entryscript.sh
             actions = re.findall(ACTION_REGEX, action, re.DOTALL)
             error_msg = self._render_template(format_error_template, actions=actions)
             ep.messages.append({"role": "user", "content": error_msg, "timestamp": time.time()})
+            ep.latest_observation = error_msg
             return OpenEnvResponse(
                 observation=error_msg,
                 episode_id=episode_id,
@@ -766,6 +936,7 @@ bash /workspace/entryscript.sh
         except Exception as e:
             error_msg = f"Command execution failed: {str(e)}"
             ep.messages.append({"role": "user", "content": error_msg, "timestamp": time.time()})
+            ep.latest_observation = error_msg
             return OpenEnvResponse(
                 observation=error_msg,
                 episode_id=episode_id,
@@ -776,6 +947,7 @@ bash /workspace/entryscript.sh
         if output.get("timeout"):
             timeout_msg = "The last command timed out. Please try another command."
             ep.messages.append({"role": "user", "content": timeout_msg, "timestamp": time.time()})
+            ep.latest_observation = timeout_msg
             return OpenEnvResponse(
                 observation=timeout_msg,
                 episode_id=episode_id,
@@ -805,6 +977,7 @@ bash /workspace/entryscript.sh
                 info["test_stats"] = test_stats
                 info["fix_patch"] = fix_patch
                 info["conversation"] = ep.messages
+                ep.latest_observation = final_observation
 
                 return OpenEnvResponse(
                     observation=final_observation,
@@ -821,6 +994,7 @@ bash /workspace/entryscript.sh
         )
         observation = self._render_template(action_observation_template, output=output)
         ep.messages.append({"role": "user", "content": observation, "timestamp": time.time()})
+        ep.latest_observation = observation
 
         return OpenEnvResponse(
             observation=observation,
@@ -848,6 +1022,181 @@ bash /workspace/entryscript.sh
             "step_count": ep.step_count,
             "done": ep.done,
         }
+
+    async def state(
+        self,
+        episode_id: Optional[str] = None,
+    ) -> OpenEnvStateResponse:
+        """Return a read-only summary of the current episode state."""
+        if not episode_id:
+            return OpenEnvStateResponse(
+                observation="No episode_id provided.",
+                done=True,
+                truncated=True,
+                checkpoint_capable=False,
+                info=self._unsupported_openenv_operation(
+                    "state",
+                    episode_id=None,
+                    message="No episode_id provided.",
+                )["info"],
+            )
+
+        ep = self._episodes.get(episode_id)
+        if not ep:
+            return OpenEnvStateResponse(
+                observation=f"Episode {episode_id} not found.",
+                episode_id=episode_id,
+                done=True,
+                truncated=True,
+                checkpoint_capable=False,
+                info=self._info(None, error={"type": "episode_not_found", "message": f"Episode {episode_id} not found.", "retryable": True}),
+            )
+
+        latest_checkpoint_id = ""
+        if ep.checkpoints:
+            latest_checkpoint_id = max(ep.checkpoints.keys(), key=lambda key: ep.checkpoints[key].created_at)
+        summary_lines = [
+            f"episode_id: {ep.episode_id}",
+            f"task_id: {ep.task_id}",
+            f"step_count: {ep.step_count}",
+            f"done: {ep.done}",
+            f"truncated: {ep.truncated}",
+            f"changed_files: {', '.join(ep.last_changed_files) if ep.last_changed_files else '(none)'}",
+            f"latest_checkpoint_id: {latest_checkpoint_id or '(none)'}",
+        ]
+        info = self._info(ep)
+        info["checkpoint_count"] = len(ep.checkpoints)
+        info["checkpoint_capable"] = True
+        info["latest_checkpoint_id"] = latest_checkpoint_id
+        info["last_patch_hash"] = ep.last_patch_hash
+        info["changed_files"] = list(ep.last_changed_files)
+        return OpenEnvStateResponse(
+            observation="\n".join(summary_lines),
+            episode_id=episode_id,
+            done=ep.done,
+            truncated=ep.truncated,
+            checkpoint_capable=True,
+            latest_checkpoint_id=latest_checkpoint_id,
+            info=info,
+        )
+
+    async def checkpoint(
+        self,
+        episode_id: Optional[str] = None,
+        label: str = "",
+    ) -> OpenEnvCheckpointResponse:
+        """Capture a working-tree checkpoint for the active episode."""
+        if not episode_id:
+            return OpenEnvCheckpointResponse(
+                episode_id=None,
+                checkpoint_id="",
+                info=self._info(None, error={"type": "no_episode_id", "message": "episode_id is required for checkpoint().", "retryable": True}),
+            )
+
+        ep = self._episodes.get(episode_id)
+        if not ep:
+            return OpenEnvCheckpointResponse(
+                episode_id=episode_id,
+                checkpoint_id="",
+                info=self._info(None, error={"type": "episode_not_found", "message": f"Episode {episode_id} not found.", "retryable": True}),
+            )
+
+        try:
+            checkpoint = self._capture_working_tree_checkpoint(ep)
+        except Exception as e:
+            return OpenEnvCheckpointResponse(
+                episode_id=episode_id,
+                checkpoint_id="",
+                info=self._info(ep, error={"type": "checkpoint_failed", "message": str(e), "retryable": True}),
+            )
+
+        ep.checkpoint_counter += 1
+        ep.checkpoints[checkpoint.checkpoint_id] = checkpoint
+        ep.last_patch_hash = checkpoint.patch_hash
+        ep.last_changed_files = list(checkpoint.changed_files)
+
+        metadata = {
+            "label": label,
+            "changed_files": checkpoint.changed_files,
+            "patch_hash": checkpoint.patch_hash,
+            "git_status_short": checkpoint.git_status_short,
+        }
+        ref = OpenEnvCheckpointRef(
+            checkpoint_id=checkpoint.checkpoint_id,
+            episode_id=episode_id,
+            created_at=checkpoint.created_at,
+            metadata=metadata,
+        )
+        info = self._info(ep)
+        info["checkpoint"] = ref.to_dict()
+        return OpenEnvCheckpointResponse(
+            episode_id=episode_id,
+            checkpoint_id=checkpoint.checkpoint_id,
+            info=info,
+        )
+
+    async def restore(
+        self,
+        episode_id: Optional[str] = None,
+        checkpoint_id: str = "",
+    ) -> OpenEnvRestoreResponse:
+        """Restore a previously captured checkpoint for the active episode."""
+        if not episode_id:
+            return OpenEnvRestoreResponse(
+                observation="No episode_id provided.",
+                episode_id=None,
+                checkpoint_id="",
+                done=True,
+                truncated=True,
+                info=self._info(None, error={"type": "no_episode_id", "message": "episode_id is required for restore().", "retryable": True}),
+            )
+
+        ep = self._episodes.get(episode_id)
+        if not ep:
+            return OpenEnvRestoreResponse(
+                observation=f"Episode {episode_id} not found.",
+                episode_id=episode_id,
+                checkpoint_id=checkpoint_id,
+                done=True,
+                truncated=True,
+                info=self._info(None, error={"type": "episode_not_found", "message": f"Episode {episode_id} not found.", "retryable": True}),
+            )
+
+        checkpoint = ep.checkpoints.get(checkpoint_id)
+        if not checkpoint:
+            return OpenEnvRestoreResponse(
+                observation=f"Checkpoint {checkpoint_id} not found.",
+                episode_id=episode_id,
+                checkpoint_id=checkpoint_id,
+                done=ep.done,
+                truncated=ep.truncated,
+                info=self._info(ep, error={"type": "checkpoint_not_found", "message": f"Checkpoint {checkpoint_id} not found.", "retryable": True}),
+            )
+
+        try:
+            self._restore_working_tree_checkpoint(ep, checkpoint)
+        except Exception as e:
+            return OpenEnvRestoreResponse(
+                observation=f"Failed to restore checkpoint {checkpoint_id}: {str(e)}",
+                episode_id=episode_id,
+                checkpoint_id=checkpoint_id,
+                done=ep.done,
+                truncated=ep.truncated,
+                info=self._info(ep, error={"type": "restore_failed", "message": str(e), "retryable": True}),
+            )
+
+        info = self._info(ep)
+        info["restored_checkpoint_id"] = checkpoint_id
+        info["last_patch_hash"] = ep.last_patch_hash
+        info["changed_files"] = list(ep.last_changed_files)
+        return OpenEnvRestoreResponse(
+            observation=ep.latest_observation or "Checkpoint restored.",
+            episode_id=episode_id,
+            checkpoint_id=checkpoint_id,
+            done=ep.done,
+            truncated=ep.truncated,
+            info=info,
+        )
 
     # ===== One-shot Evaluation Interface =====
 
