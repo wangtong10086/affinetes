@@ -655,25 +655,30 @@ bash /workspace/entryscript.sh
         )
 
     def _restore_working_tree_checkpoint(self, ep: EpisodeState, checkpoint: EpisodeCheckpoint) -> None:
-        self._sanitize_git_in_container(ep.container_id)
+        old_container_id = ep.container_id
+        restore_name = f"swe-infinite-openenv-{ep.episode_id[:8]}-restore-{uuid.uuid4().hex[:4]}"
+        new_container_id = self._start_container(ep.docker_image, restore_name)
+        self._sanitize_git_in_container(new_container_id)
+        ep.container_id = new_container_id
+        self._stop_container(old_container_id)
 
         for path, meta in checkpoint.file_snapshots.items():
             quoted = shlex.quote(path)
             if not meta.get("exists", True):
-                self._execute_in_container(ep.container_id, self._command(f"rm -f -- {quoted}"), timeout=30)
+                self._execute_in_container(new_container_id, self._command(f"rm -f -- {quoted}"), timeout=30)
                 continue
             parent = Path(path).parent.as_posix()
             if parent and parent != ".":
-                self._execute_in_container(ep.container_id, self._command(f"mkdir -p -- {shlex.quote(parent)}"), timeout=30)
+                self._execute_in_container(new_container_id, self._command(f"mkdir -p -- {shlex.quote(parent)}"), timeout=30)
             content_b64 = meta.get("content_b64", "")
             write_cmd = f"printf '%s' {shlex.quote(content_b64)} | base64 -d > {quoted}"
-            result = self._execute_in_container(ep.container_id, self._command(write_cmd), timeout=60)
+            result = self._execute_in_container(new_container_id, self._command(write_cmd), timeout=60)
             if result.get("returncode", 1) != 0:
                 raise RuntimeError(f"failed to restore file snapshot: {path}")
 
         if checkpoint.staged_paths:
             quoted_paths = " ".join(shlex.quote(path) for path in checkpoint.staged_paths)
-            stage_result = self._execute_in_container(ep.container_id, self._command(f"git add -A -- {quoted_paths}"), timeout=60)
+            stage_result = self._execute_in_container(new_container_id, self._command(f"git add -A -- {quoted_paths}"), timeout=60)
             if stage_result.get("returncode", 1) != 0:
                 raise RuntimeError("failed to restore staged paths")
 
